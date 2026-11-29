@@ -330,6 +330,27 @@ def outside_restart_wait():
         _REFUSE_RESTART_WAIT.reset(token)
 
 
+def _parked_profile_remedy(reason_code: str | None, home) -> str:
+    """The way out of a parked profile, appended to its verdict (#161443).
+
+    A parked profile is a deliberate multiplexer refusal, not a launch or credential failure, so the
+    CLI's generic "couldn't start the model connection … run ``hermes doctor``"/``/model`` copy
+    misdirects the user. Why it was parked is already in the verdict's detail; the remedy is to
+    start the HOST gateway again once that reason is resolved — a per-profile ``gateway start``
+    would spawn the standalone secondary the multiplexer just refused to serve. The default home is
+    never parked, so its messages stay byte-identical.
+    """
+    if reason_code != "profile_parked":
+        return ""
+    from hermes_constants import named_profile_home
+
+    profile = named_profile_home(home)
+    if profile is None:
+        return ""
+    return (f"; profile '{profile.name}' is parked — start the host gateway once the reason above "
+            f"is resolved: `hermes gateway start`")
+
+
 @asynccontextmanager
 async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_FRAME_BYTES):
     """Attach to this home's owner. ``endpoint``: an already-discovered ready owner to dial as-is
@@ -371,8 +392,10 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
                 # A multi-line startup report (redacted traceback tail + where the full log is).
                 raise GatewayUnavailableError(f"Gateway could not start: {detail}", result.state, result.reason_code)
             detail = f" ({detail})" if detail else ""
-            raise GatewayUnavailableError(f"Gateway {result.state}: {result.reason_code or 'not_ready'}{detail}",
-                                          result.state, result.reason_code)
+            raise GatewayUnavailableError(
+                f"Gateway {result.state}: {result.reason_code or 'not_ready'}{detail}"
+                f"{_parked_profile_remedy(result.reason_code, home)}",
+                result.state, result.reason_code)
         endpoint = result.endpoint
         try:
             policy: dict = {"refuse_restart_wait": True} if _REFUSE_RESTART_WAIT.get() else {}
@@ -380,8 +403,10 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         except DiscoveryError as exc:
             # The control socket refused the ticket: the verdict discovery gives the same refusal.
             detail = exc.bounded_detail(500)
-            raise GatewayUnavailableError(f"Gateway inaccessible: {exc.reason}" + (f" ({detail})" if detail else ""),
-                                          "inaccessible", exc.reason) from exc
+            raise GatewayUnavailableError(
+                f"Gateway inaccessible: {exc.reason}" + (f" ({detail})" if detail else "")
+                + _parked_profile_remedy(exc.reason, home),
+                "inaccessible", exc.reason) from exc
         url, protocols = gateway_ws_target(endpoint, ticket)
     try:
         # The gateway is a loopback (or explicitly named) peer, never something to route through the
